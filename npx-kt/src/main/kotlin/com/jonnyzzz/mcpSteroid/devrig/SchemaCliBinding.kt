@@ -230,7 +230,8 @@ private fun bindParam(command: CliktCommand, spec: InputSchemaParamSpec): BoundP
     // (`--code` above `--code-file`); Clikt renders options in registration order.
     val value = if (spec.cliPositional) bindPositionalWithCompatibilityFlag(command, spec) else bindOption(command, spec)
     val fileOption = spec.cliFileSource?.let { source ->
-        command.option(source.flag, help = source.synopsis, metavar = "PATH").also { command.registerOption(it) }
+        command.option(source.flag, help = source.synopsis + spec.sourceRule(), metavar = "PATH")
+            .also { command.registerOption(it) }
     }
     val filePath: () -> String? = { fileOption?.value }
     registerRequirednessChecks(command, spec, value, filePath)
@@ -368,7 +369,7 @@ private fun bindExtra(command: CliktCommand, option: CliExtraOption): BoundExtra
         // A switch has no third state to preserve: it is not a tool parameter, so no tool-side default can
         // be overwritten by reporting an absent switch as false.
         CliOptionType.BOOLEAN -> {
-            val bound = command.option(option.flag, help = option.synopsis).flag()
+            val bound = command.option(option.flag, help = "${option.synopsis} (default false)").flag()
             command.registerOption(bound)
             BoundExtra(option) { bound.value }
         }
@@ -392,7 +393,7 @@ private fun bindOption(command: CliktCommand, spec: InputSchemaParamSpec): () ->
         // keeps the last, so `--flag --no-flag` would silently resolve to whichever came last. `transformAll`
         // sees every occurrence, so a caller who supplied both spellings is told they contradict rather than
         // having the order decide it; absence still yields null (the third state) and one spelling still wins.
-        val bound = command.option(spec.cliFlag, help = spec.cliSynopsis).nullableFlag(negativeFlag)
+        val bound = command.option(spec.cliFlag, help = spec.focusedHelp()).nullableFlag(negativeFlag)
             .transformAll { calls ->
                 if (calls.contains(true) && calls.contains(false)) fail(
                     "give either ${spec.cliFlag} or $negativeFlag, not both"
@@ -402,7 +403,7 @@ private fun bindOption(command: CliktCommand, spec: InputSchemaParamSpec): () ->
         command.registerOption(bound)
         return { bound.value?.let { JsonPrimitive(it) } }
     }
-    val typed = command.option(spec.cliFlag, help = spec.cliSynopsis).typedJson(spec)
+    val typed = command.option(spec.cliFlag, help = spec.focusedHelp()).typedJson(spec)
     if (spec.type == "array") {
         // Repeated occurrences (`--flag=a --flag=b`); never a delimiter protocol.
         val bound = typed.multiple(required = required)
@@ -428,7 +429,7 @@ private fun bindPositional(
     spec: InputSchemaParamSpec,
     required: Boolean = spec.cliRequired,
 ): () -> JsonElement? {
-    val typed = command.argument(spec.name, help = spec.cliSynopsis).typedJson(spec)
+    val typed = command.argument(spec.name, help = spec.focusedHelp()).typedJson(spec)
     if (spec.type == "array") {
         val bound = typed.multiple(required = required)
         command.registerArgument(bound)
@@ -532,6 +533,27 @@ private fun InputSchemaParamSpec.cliBounds(): CliBounds {
         min = listOfNotNull(cliMinimum, extra["minimum"]?.jsonPrimitive?.doubleOrNull).maxOrNull(),
         max = listOfNotNull(cliMaximum, extra["maximum"]?.jsonPrimitive?.doubleOrNull).minOrNull(),
     )
+}
+
+private fun InputSchemaParamSpec.sourceRule(): String {
+    val source = cliFileSource ?: return ""
+    val rule = if (required) "required, exactly one of" else "at most one of"
+    return " ($rule $cliFlag or ${source.flag})"
+}
+
+private fun InputSchemaParamSpec.focusedHelp(): String = buildString {
+    append(cliSynopsis)
+    if (cliFileSource != null) append(sourceRule())
+    else if (cliRequired) append(" (required)")
+
+    val valueType = cliValueType()
+    if (valueType == CliValueType.INTEGER || valueType == CliValueType.NUMBER) {
+        val bounds = cliBounds()
+        val min = if (valueType == CliValueType.INTEGER) bounds.minInt else bounds.min
+        val max = if (valueType == CliValueType.INTEGER) bounds.maxInt else bounds.max
+        min?.let { append(" (minimum $it)") }
+        max?.let { append(" (maximum $it)") }
+    }
 }
 
 /** The CLI demands a parameter only when the tool requires it and cannot supply it itself. */
