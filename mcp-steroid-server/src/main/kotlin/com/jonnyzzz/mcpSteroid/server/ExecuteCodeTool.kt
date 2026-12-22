@@ -138,12 +138,13 @@ class ExecuteCodeToolSpec(val handler: () -> ExecuteCodeToolHandler) : McpToolBa
     private val defaultTimeoutSeconds = 600
     val timeout = InputSchemaElement.param("timeout")
         .description("Timeout in seconds for your script BODY (default: $defaultTimeoutSeconds, configurable via mcp.steroid.execution.timeout registry key). The smart_non_modal pre-flight steps have their own internal bounds not governed by this value: the commit and smart-mode waits (60s each) and the dialog-less modal-progress wait (120s, mcp.steroid.execution.dialogless.modal.wait.ms — emits progress notifications while the IDE settles).")
-        .cliSynopsis("seconds to allow the script body to run (default 600)")
+        .cliSynopsis("seconds to allow the script body to run (default $defaultTimeoutSeconds)")
         .int()
         .withDefaultValue(defaultTimeoutSeconds)
         .cliMinimum(1.0)
         .registerToSchema()
 
+    private val defaultModal = ModalMode.SMART_NON_MODAL
     val modal = InputSchemaElement.param("modal")
         .description(
             "IDE preparation + modal-dialog policy for the script. Default 'smart_non_modal' is right for " +
@@ -166,9 +167,9 @@ class ExecuteCodeToolSpec(val handler: () -> ExecuteCodeToolHandler) : McpToolBa
                 "dialogs included; for intentional modal-dialog workflows (open/inspect/close a dialog " +
                 "yourself) or trivial / hardcoded IDE actions ONLY, never for PSI/editing."
         )
-        .cliSynopsis("modal-dialog policy for running the script")
+        .cliSynopsis("modal-dialog policy for running the script (default ${defaultModal.wire})")
         .enumString(ModalMode.entries.associateBy { it.wire })
-        .withDefaultValue(ModalMode.SMART_NON_MODAL)
+        .withDefaultValue(defaultModal)
         .registerToSchema()
 
     override suspend fun call(context: ToolCallContext): ToolCallResult {

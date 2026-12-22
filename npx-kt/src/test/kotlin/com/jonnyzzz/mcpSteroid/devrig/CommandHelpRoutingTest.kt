@@ -1,6 +1,9 @@
 /* Copyright 2025-2026 Eugene Petrenko (mcp@jonnyzzz.com); Copyright 2025-2026 JetBrains. Use of this source code is governed by the Apache 2.0 license. */
 package com.jonnyzzz.mcpSteroid.devrig
 
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.double
+import kotlinx.serialization.json.jsonPrimitive
 import org.junit.jupiter.api.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -18,6 +21,56 @@ class CommandHelpRoutingTest {
         val invocation = parseDevrigCommand(arrayOf(*args))
         assertEquals("help", invocation.commandPath, "expected help for ${args.toList()}")
         return assertNotNull(invocation.informationalText)
+    }
+
+    @Test
+    fun `focused help shows the live binding requirements and constraints`() {
+        for (tool in devrigCliTools().filterNot { it.cli.hidden }) {
+            val text = help(tool.cli.name, "--help").replace(Regex("\\s+"), " ")
+            fun expect(fragment: String) {
+                assertTrue(fragment in text, "${tool.cli.name} missing '$fragment' in:\n$text")
+            }
+            for (param in tool.schema.asCliParams().filterNot { it.cliHidden }) {
+                val synopsis = param.cliSynopsis.replace("`", "")
+                val source = param.cliFileSource
+                val requirement = when {
+                    source != null -> {
+                        val rule = if (param.required) "required, exactly one of" else "at most one of"
+                        " ($rule ${param.cliFlag} or ${source.flag})"
+                    }
+                    param.required && !param.cliOptional -> " (required)"
+                    else -> ""
+                }
+                if (source != null) expect(source.synopsis.replace("`", "") + requirement)
+                param.enumValues?.forEach { expect(it) }
+
+                val extra = buildJsonObject { param.extra(this) }
+                val min = listOfNotNull(param.cliMinimum, extra["minimum"]?.jsonPrimitive?.double).maxOrNull()
+                val max = listOfNotNull(param.cliMaximum, extra["maximum"]?.jsonPrimitive?.double).minOrNull()
+                val integer = param.type == "integer"
+                val expected = buildString {
+                    append(synopsis)
+                    append(requirement)
+                    if (min != null) {
+                        val lower = if (integer) kotlin.math.ceil(min).toInt() else min
+                        append(" (minimum $lower)")
+                    }
+                    if (max != null) {
+                        val upper = if (integer) kotlin.math.floor(max).toInt() else max
+                        append(" (maximum $upper)")
+                    }
+                }
+                expect(expected)
+            }
+            for (extra in tool.cli.extraOptions) expect("${extra.synopsis} (default false)")
+        }
+    }
+
+    @Test
+    fun `execute_code help gives defaults in CLI spelling`() {
+        val text = help("help", "execute_code").replace(Regex("\\s+"), " ")
+        assertTrue("(default smart_non_modal)" in text, text)
+        assertTrue("(default 600) (minimum 1)" in text, text)
     }
 
     @Test
