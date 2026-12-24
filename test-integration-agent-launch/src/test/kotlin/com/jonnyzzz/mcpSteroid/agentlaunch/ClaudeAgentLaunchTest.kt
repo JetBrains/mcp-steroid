@@ -6,6 +6,7 @@ import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.BeforeAll
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.TestInstance
+import java.io.IOException
 import java.net.URI
 import java.net.http.HttpClient
 import java.net.http.HttpRequest
@@ -15,7 +16,8 @@ import java.nio.file.Path
 import java.time.Duration
 import kotlin.io.path.absolutePathString
 import kotlin.io.path.createDirectories
-import kotlin.io.path.readText
+import kotlin.io.path.listDirectoryEntries
+import kotlin.io.path.readLines
 import kotlin.io.path.writeText
 
 /**
@@ -55,9 +57,6 @@ class ClaudeAgentLaunchTest {
         val pluginDir = writeProbePlugin(cacheDir.resolve("probe-plugin"))
 
         val fakeHome = Files.createTempDirectory(cacheDir, "home").toAbsolutePath()
-        val logFile = fakeHome.resolve("portable-probe.log")
-        Files.deleteIfExists(logFile)
-
         val result = RunProcessRequest(
             args = listOf(
                 claudeBin.absolutePathString(),
@@ -73,9 +72,20 @@ class ClaudeAgentLaunchTest {
             .startProcess()
             .awaitForProcessFinish()
 
-        logLines = if (Files.exists(logFile)) logFile.readText().lines() else emptyList()
+        val required = buildSet {
+            add("mcp-fullpath")
+            add("hook-shell-default")
+            add("hook-devrig-pattern")
+            if (host == Host.WINDOWS) {
+                add("hook-exec-cmdc")
+                add("hook-shell-powershell")
+            } else {
+                add("hook-exec-extensionless")
+            }
+        }
+        logLines = awaitProbeLog(fakeHome, required)
         println("[probe] host=$host claude exit=${result.exitCode}")
-        println("[probe] portable-probe.log:\n${if (logLines.isEmpty()) "(empty / not created)" else logLines.joinToString("\n")}")
+        println("[probe] portable-probe-*.log:\n${if (logLines.isEmpty()) "(empty / not created)" else logLines.joinToString("\n")}")
     }
 
     // ---- MCP server (stdio) ------------------------------------------------------------------------
@@ -174,7 +184,7 @@ class ClaudeAgentLaunchTest {
         return dest
     }
 
-    private fun writeProbePlugin(root: Path): Path {
+    fun writeProbePlugin(root: Path): Path {
         root.resolve(".claude-plugin").createDirectories()
         root.resolve("hooks").createDirectories()
         root.resolve("bin").createDirectories()
@@ -201,7 +211,7 @@ class ClaudeAgentLaunchTest {
                   { "type": "command", "command": "${'$'}{CLAUDE_PLUGIN_ROOT}/bin/probe", "args": ["hook-exec-extensionless"] },
                   { "type": "command", "command": "${'$'}{CLAUDE_PLUGIN_ROOT}/bin/probe.cmd", "args": ["hook-exec-cmd"] },
                   { "type": "command", "command": "cmd", "args": ["/c", "${'$'}{CLAUDE_PLUGIN_ROOT}\\bin\\probe.cmd", "hook-exec-cmdc"] },
-                  { "type": "command", "command": "printf 'LAUNCHED tag=hook-shell-default via=shell\\n' >> \"${'$'}HOME/portable-probe.log\"" },
+                  { "type": "command", "command": "printf 'LAUNCHED tag=hook-shell-default via=shell\\n' >> \"${'$'}HOME/portable-probe-hook-shell-default.log\"" },
                   { "type": "command", "command": "& \"${'$'}{CLAUDE_PLUGIN_ROOT}\\bin\\probe.cmd\" hook-shell-powershell", "shell": "powershell" },
                   { "type": "command", "command": "${'$'}{CLAUDE_PLUGIN_ROOT}/bin/devrig-style-hook" }
                 ] } ]
@@ -213,19 +223,19 @@ class ClaudeAgentLaunchTest {
         root.resolve("bin/probe.cmd").writeText(
             "@echo off\r\n" +
                 "set \"TAG=%~1\"\r\n" +
-                ">>\"%USERPROFILE%\\portable-probe.log\" echo LAUNCHED tag=%TAG% via=cmd\r\n" +
+                ">>\"%USERPROFILE%\\portable-probe-%TAG%.log\" echo LAUNCHED tag=%TAG% via=cmd|| exit /b 1\r\n" +
                 "exit /b 0\r\n",
         )
         // Unix probe (sh): tag + via=sh. On Windows this is the MCP negative control (must NOT run).
         writeExecutableSh(
             root.resolve("bin/probe"),
-            "#!/bin/sh\n" + "echo \"LAUNCHED tag=\$1 via=sh\" >> \"\$HOME/portable-probe.log\"\n",
+            "#!/bin/sh\n" + "echo \"LAUNCHED tag=\$1 via=sh\" >> \"\$HOME/portable-probe-\$1.log\"\n",
         )
         // devrig-style hook: a #!/bin/sh script referenced shell-form (no args) — exactly how
         // check-devrig / devrig-progress / devrig-recover are written.
         writeExecutableSh(
             root.resolve("bin/devrig-style-hook"),
-            "#!/bin/sh\n" + "echo \"LAUNCHED tag=hook-devrig-pattern via=script\" >> \"\$HOME/portable-probe.log\"\n",
+            "#!/bin/sh\n" + "echo \"LAUNCHED tag=hook-devrig-pattern via=script\" >> \"\$HOME/portable-probe-hook-devrig-pattern.log\"\n",
         )
         return root
     }
@@ -234,4 +244,28 @@ class ClaudeAgentLaunchTest {
         path.writeText(content)
         path.toFile().setExecutable(true)
     }
+}
+
+// Claude can exit before its children finish. Wait up to 5s for required tags, then allow
+// 300ms of quiet within that budget for unexpected launches. Keep all evidence for the matrix.
+fun awaitProbeLog(home: Path, required: Set<String>, pause: () -> Unit = { Thread.sleep(100) }): List<String> {
+    val maxPolls = 50
+    var previous = emptyList<String>()
+    var quietPolls = 0
+    for (poll in 0..maxPolls) {
+        if (poll > 0) pause()
+        val lines = try {
+            home.listDirectoryEntries("portable-probe-*.log").sorted().flatMap { it.readLines() }
+        } catch (e: IOException) {
+            // A Windows writer may still hold the file open.
+            if (poll == maxPolls) throw e
+            System.err.println("[probe] retrying log read: $e")
+            quietPolls = 0
+            continue
+        }
+        quietPolls = if (lines == previous) quietPolls + 1 else 0
+        if (quietPolls >= 3 && required.all { tag -> lines.any { "tag=$tag " in it } }) return lines
+        previous = lines
+    }
+    return previous
 }
